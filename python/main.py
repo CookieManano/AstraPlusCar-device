@@ -66,7 +66,7 @@ def check_features(args):
             check_voice_ready(args.voice_model, args.voice_device)
         except Exception as exc:
             errors.append(f'Voice: {exc}')
-    if args.lidar:
+    if args.lidar and args.mode != 'phone':
         from lidar_probe import check_lidar_ready
         try:
             check_lidar_ready(args.lidar_sdk, args.lidar_port)
@@ -155,6 +155,15 @@ def run(args):
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError('Another AstraPlusCar main program owns the hardware') from exc
+        try:
+            import cv2
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
+        lidar = None
+        if args.lidar:
+            from lidar_probe import LidarService
+            lidar = LidarService(args.lidar_sdk, args.lidar_port, args.lidar_baudrate, log.info)
         # Phone driving needs a 30 Hz feed without the cost of 1080p JPEGs.
         # Keep the AI/manual camera configuration unchanged.
         camera_info = dict(CAMERA_INFO)
@@ -229,14 +238,15 @@ def run(args):
             cleanup.callback(voice.close)
             voice.start()
             services.append(voice)
-        if args.lidar:
-            from lidar_probe import LidarService
-            lidar = LidarService(args.lidar_sdk, args.lidar_port, args.lidar_baudrate, log.info)
+        if lidar is not None:
             cleanup.callback(lidar.close)
-            lidar.start()
+            if args.mode == 'phone':
+                lidar.start(wait_for_scan=False)
+            else:
+                lidar.start()
+                if args.camera and not phone_mode:
+                    preview.set_lidar(lidar)
             services.append(lidar)
-            if args.camera and not phone_mode:
-                preview.set_lidar(lidar)
 
         # Only this process opens the chassis, after optional services are ready.
         from src.utils import Controller
@@ -257,8 +267,13 @@ def run(args):
                         cleanup.enter_context(navigation_cleanup.pop_all())
                 except Exception:
                     log.exception('Navigation unavailable; manual phone control remains available')
-            if navigator is not None and getattr(navigator, "motion_clear", None) is not None:
-                arbiter.motion_filter = navigator.manual_motion_safe
+            if args.mode == 'phone':
+                def phone_motion_safe(action):
+                    return (lidar is not None and lidar.ready.is_set() and lidar.scan() is not None and (
+                        navigator is None or navigator.motion_clear is None or
+                        navigator.manual_motion_safe(action)))
+
+                arbiter.motion_filter = phone_motion_safe
             phone = PhoneControl(inbox, navigator)
             preview = PhoneService(camera, snapshots, lidar, phone, args.phone_port,
                                    secondary=secondary, dual_camera=args.mode == 'phone')
@@ -303,6 +318,8 @@ def run(args):
             if not camera_process.is_alive():
                 raise RuntimeError('Camera process exited')
             for service in services:
+                if args.mode == 'phone' and service is lidar and getattr(lidar, 'reconnect', False):
+                    continue
                 if service.error is not None:
                     raise RuntimeError(f'{type(service).__name__} failed: {service.error}')
             if scene_process is not None and not scene_process.is_alive():

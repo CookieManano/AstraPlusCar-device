@@ -90,7 +90,14 @@ class CameraStream:
         self.stamp = 0
         self.stopping = False
         self.error = None
+        self.active_streams = 0
+        self.last_consumer_at = 0.0
         self.thread = Thread(target=self.capture, name='preview-encoder', daemon=True)
+
+    def note_consumer(self):
+        with self.condition:
+            self.last_consumer_at = time.monotonic()
+            self.condition.notify_all()
 
     def start(self):
         self.thread.start()
@@ -99,15 +106,20 @@ class CameraStream:
         try:
             next_encode = time.monotonic()
             while not self.stopping:
+                passthrough = getattr(self.camera, 'jpeg_only', False) is True
                 with self.condition:
-                    self.condition.wait_for(lambda: self.stopping,
-                                            timeout=max(0, next_encode - time.monotonic()))
+                    if passthrough and self.jpeg_scale == 2:
+                        self.condition.wait_for(
+                            lambda: self.stopping or self.active_streams > 0 or time.monotonic() - self.last_consumer_at <= 3.0,
+                            timeout=max(0, next_encode - time.monotonic()))
+                    else:
+                        self.condition.wait_for(lambda: self.stopping,
+                                                timeout=max(0, next_encode - time.monotonic()))
                 if self.stopping:
                     break
                 wait_for_frame = getattr(self.camera, 'wait_for_frame', None)
                 if wait_for_frame is not None:
                     wait_for_frame(self.stamp)
-                passthrough = getattr(self.camera, 'jpeg_only', False) is True
                 if passthrough:
                     jpeg, stamp = self.camera.read_jpeg()
                 else:
@@ -136,10 +148,16 @@ class CameraStream:
                         self.jpeg, self.stamp = jpeg, stamp
                         self.sequence += 1
                         self.condition.notify_all()
-                    # Keep an absolute cadence. A late wakeup must not push
-                    # every later frame back or impose a second camera timer.
-                    next_encode = (time.monotonic() if passthrough else
-                                   max(next_encode + 1 / self.fps, time.monotonic()))
+                    # Keep an absolute cadence. When no consumer is attached to
+                    # a downscaled passthrough stream, pace JPEG rescaling to 5 Hz
+                    # to reduce idle CPU contention with localization and control.
+                    if passthrough and self.jpeg_scale == 2:
+                        idle = (self.active_streams == 0 and
+                                time.monotonic() - self.last_consumer_at > 3.0)
+                        next_encode = time.monotonic() + (0.2 if idle else 0.0)
+                    else:
+                        next_encode = (time.monotonic() if passthrough else
+                                       max(next_encode + 1 / self.fps, time.monotonic()))
                 else:
                     with self.condition:
                         self.condition.wait_for(lambda: self.stopping, timeout=0.005)
@@ -231,6 +249,10 @@ class PreviewHandler(BaseHTTPRequestHandler):
         sequence = 0
         sent = 0
         next_send = time.monotonic()
+        with stream.condition:
+            stream.active_streams += 1
+            stream.last_consumer_at = time.monotonic()
+            stream.condition.notify_all()
         try:
             while True:
                 with stream.condition:
@@ -257,6 +279,10 @@ class PreviewHandler(BaseHTTPRequestHandler):
             log.warning('MJPEG stream closed for %s at frame %s: %s',
                         self.client_address[0], sequence, exc)
             return
+        finally:
+            with stream.condition:
+                stream.active_streams = max(0, stream.active_streams - 1)
+                stream.last_consumer_at = time.monotonic()
 
 
 class PreviewServer(ThreadingHTTPServer):

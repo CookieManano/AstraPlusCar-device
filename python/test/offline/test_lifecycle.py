@@ -276,6 +276,191 @@ class LidarTest(unittest.TestCase):
             reader.close()
             os.close(write_fd)
 
+    def test_phone_mode_lidar_clears_state_and_reconnects_after_drop(self):
+        import lidar_probe
+        service = lidar_probe.LidarService('sdk', 'port', 115200, report=lambda _: None)
+        attempts = []
+        recovered = threading.Event()
+        dropped = threading.Event()
+
+        def fake_collect(sdk, port, baudrate, seconds, stop_event, publish, publish_scan):
+            attempts.append(len(attempts) + 1)
+            now = time.monotonic()
+            sweep = lidar_probe.ScanSweep((), now - 0.1, now)
+            summary = dict(observed_at='2026-12-27T15:00:00+08:00', serial='ABC',
+                           health='OK', status='scanning', points=10,
+                           nearest_mm=200, front_nearest_mm=300,
+                           sector_90_mm=400, sector_180_mm=500, sector_270_mm=600)
+            publish(summary)
+            publish_scan(sweep)
+            if len(attempts) == 1:
+                dropped.set()
+                raise RuntimeError('Lidar SDK output closed')
+            recovered.set()
+            stop_event.wait(2)
+
+        with patch.object(lidar_probe, 'collect_scan', side_effect=fake_collect):
+            service.start(wait_for_scan=False)
+            self.assertTrue(recovered.wait(timeout=3))
+            self.assertTrue(dropped.is_set())
+            self.assertGreaterEqual(len(attempts), 2)
+            self.assertTrue(service.ready.is_set())
+            self.assertIsNotNone(service.scan())
+            self.assertIsNone(service.error)
+            service.close()
+
+    def test_phone_mode_lidar_clears_ready_and_scan_immediately_on_error(self):
+        import lidar_probe
+        service = lidar_probe.LidarService('sdk', 'port', 115200, report=lambda _: None)
+        state_during_wait = {}
+
+        def fake_collect(sdk, port, baudrate, seconds, stop_event, publish, publish_scan):
+            now = time.monotonic()
+            publish(dict(observed_at='2026-12-27T15:00:00+08:00', serial='ABC',
+                         health='OK', status='scanning', points=10,
+                         nearest_mm=200, front_nearest_mm=300,
+                         sector_90_mm=400, sector_180_mm=500, sector_270_mm=600))
+            publish_scan(lidar_probe.ScanSweep((), now - 0.1, now))
+            raise RuntimeError('USB disconnect')
+
+        original_wait = service.stopping.wait
+
+        def inspect_wait(timeout=None):
+            state_during_wait['ready'] = service.ready.is_set()
+            state_during_wait['scan'] = service.scan()
+            state_during_wait['status'] = service.status()['status']
+            state_during_wait['error'] = service.error
+            service.stopping.set()
+            return True
+
+        with patch.object(lidar_probe, 'collect_scan', side_effect=fake_collect), \
+                patch.object(service.stopping, 'wait', side_effect=inspect_wait):
+            service.start(wait_for_scan=False)
+            service.thread.join(timeout=2)
+        self.assertFalse(state_during_wait['ready'])
+        self.assertIsNone(state_during_wait['scan'])
+        self.assertEqual(state_during_wait['status'], 'error')
+        self.assertIsNotNone(state_during_wait['error'])
+        _ = original_wait
+
+    def test_non_phone_lidar_fails_fast_and_does_not_reconnect(self):
+        import lidar_probe
+        service = lidar_probe.LidarService('sdk', 'port', 115200, report=lambda _: None)
+        calls = []
+
+        def fake_collect(*args, **kwargs):
+            calls.append(1)
+            raise RuntimeError('port missing')
+
+        with patch.object(lidar_probe, 'collect_scan', side_effect=fake_collect):
+            with self.assertRaisesRegex(RuntimeError, 'port missing'):
+                service.start()
+            service.thread.join(timeout=2)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(service.reconnect)
+        self.assertIsNotNone(service.error)
+
+    def test_phone_mode_survives_temporary_lidar_error_and_blocks_motion(self):
+        events = []
+        motion_safety_results = []
+        camera = Mock()
+        camera.memory_name = 'test'
+        camera.stop_sign = types.SimpleNamespace(value=False)
+        camera.wait_until_ready.return_value = True
+        camera.camera_info.return_value = {}
+        camera.check_fresh.return_value = None
+
+        class Process:
+            def __init__(self, target, args=(), name=None):
+                self.pid, self.alive = None, False
+            def start(self):
+                self.pid, self.alive = 123, True
+            def is_alive(self):
+                return self.alive
+            def join(self, timeout=None):
+                self.alive = False
+            def terminate(self):
+                self.alive = False
+            kill = terminate
+            def close(self):
+                pass
+
+        context = types.SimpleNamespace(Process=Process, Queue=CloseableQueue,
+                                        Event=threading.Event,
+                                        Value=lambda _, value: types.SimpleNamespace(value=value))
+
+        class FakeLidar:
+            def __init__(self, *args, **kwargs):
+                self.ready = threading.Event()
+                self.error = None
+                self.reconnect = False
+                self._scan = None
+            def start(self, *, wait_for_scan=True):
+                events.append(('lidar-start', wait_for_scan))
+                self.reconnect = not wait_for_scan
+            def scan(self):
+                return self._scan
+            def close(self):
+                events.append(('lidar-close',))
+
+        class FakeService:
+            error = None
+            def __init__(self, *args, **kwargs):
+                self.stream = self
+            def start(self):
+                pass
+            def close(self):
+                pass
+            def request(self):
+                pass
+
+        ticks = {'n': 0}
+        lidar_holder = {}
+        real_fake_lidar = FakeLidar
+
+        def make_lidar(*args, **kwargs):
+            inst = real_fake_lidar(*args, **kwargs)
+            lidar_holder['lidar'] = inst
+            return inst
+
+        def fake_tick(self_phone, arbiter):
+            ticks['n'] += 1
+            lidar = lidar_holder['lidar']
+            if ticks['n'] == 1:
+                events.append(('camera-ready-before-lidar', True))
+                lidar.error = RuntimeError('temporary USB disconnect')
+                lidar.ready.clear()
+                lidar._scan = None
+                motion_safety_results.append(('disconnected', arbiter.motion_filter(object())))
+            elif ticks['n'] == 2:
+                now = time.monotonic()
+                lidar.error = None
+                lidar.ready.set()
+                lidar._scan = (now,)
+                motion_safety_results.append(('reconnected', arbiter.motion_filter(object())))
+            else:
+                raise KeyboardInterrupt
+
+        controller = Mock()
+        args = main.parse_args(['--mode', 'phone'])
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(utils.__dict__, CameraBroadcaster=Mock(return_value=camera),
+                                          Controller=Mock(return_value=controller), log=Mock()))
+            stack.enter_context(patch.object(main, 'get_context', return_value=context))
+            stack.enter_context(patch.object(main, 'check_features'))
+            stack.enter_context(patch('main.fcntl.flock'))
+            stack.enter_context(patch('camera_tasks.SnapshotWriter', FakeService))
+            stack.enter_context(patch('lidar_probe.LidarService', make_lidar))
+            stack.enter_context(patch('live_navigation.live_navigator', return_value=None))
+            stack.enter_context(patch('phone_mode.PhoneService', FakeService))
+            stack.enter_context(patch('phone_mode.PhoneControl.tick', fake_tick))
+            stack.enter_context(patch('usb_camera.DEFAULT_WEBCAM', '/nonexistent-webcam'))
+            with self.assertRaises(KeyboardInterrupt):
+                main.run(args)
+        self.assertIn(('lidar-start', False), events)
+        self.assertEqual(motion_safety_results, [('disconnected', False), ('reconnected', True)])
+        camera.wait_until_ready.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

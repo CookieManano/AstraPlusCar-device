@@ -39,6 +39,7 @@ class ScanMatcher:
         iy, ix = np.nonzero(self.position_mask[::stride, ::stride])
         centers = np.column_stack((ix, iy)) * stride
         self.global_xy = (centers + 0.5) * grid.resolution + grid.origin
+        self._bin_cache = {}
 
     def robot_points(self, sweep, minimum_distance=0.05):
         angles = self.sensor_yaw - np.radians([p.angle_degrees for p in sweep.points])
@@ -52,19 +53,31 @@ class ScanMatcher:
         # Equal angular bins prevent heavily sampled surfaces from dominating
         # the match. Very close returns can include the mounting hardware;
         # clearance checks still use the complete, unfiltered safety scan.
+        cache_key = (id(sweep), sweep.stamp, sector_degrees)
+        cached = self._bin_cache.get(cache_key)
+        if cached is not None:
+            return cached
         angles = np.array([p.angle_degrees for p in sweep.points])
         distances = np.array([p.distance_mm for p in sweep.points]) / 1000
         valid = np.isfinite(angles) & np.isfinite(distances) & (distances >= 0.18) & (distances <= 8)
         angles, distances = angles[valid], distances[valid]
-        bins = (angles // sector_degrees).astype(int)
-        selected = []
-        for sector in np.unique(bins):
-            group = np.flatnonzero(bins == sector)
-            selected.append(group[np.argsort(distances[group])[len(group) // 2]])
-        angles = self.sensor_yaw - np.radians(angles[selected])
-        distances = distances[selected]
-        return np.column_stack((self.sensor_x + distances * np.cos(angles),
-                                self.sensor_y + distances * np.sin(angles)))
+        if len(angles) == 0:
+            result = np.empty((0, 2))
+        else:
+            bins = (angles // sector_degrees).astype(np.int32)
+            order = np.lexsort((distances, bins))
+            sorted_bins = bins[order]
+            starts = np.flatnonzero(np.r_[True, sorted_bins[1:] != sorted_bins[:-1]])
+            ends = np.r_[starts[1:], len(order)]
+            selected = order[starts + (ends - starts) // 2]
+            angles = self.sensor_yaw - np.radians(angles[selected])
+            distances = distances[selected]
+            result = np.column_stack((self.sensor_x + distances * np.cos(angles),
+                                      self.sensor_y + distances * np.sin(angles)))
+        if len(self._bin_cache) >= 4:
+            self._bin_cache.clear()
+        self._bin_cache[cache_key] = result
+        return result
 
     def _free_ray_points(self, points):
         rays = points[::2] - (self.sensor_x, self.sensor_y)
@@ -231,28 +244,38 @@ class ScanMatcher:
         if len(reference) < 30:
             return None
         normal = np.column_stack((-tangent[:, 1], tangent[:, 0])) / length[valid, None]
+        ref_norm2 = np.einsum('ij,ij->i', reference, reference)
         offset = np.zeros(2)
         heading = 0.0
         for _ in range(5):
             cosine, sine = math.cos(heading), math.sin(heading)
             rotation = np.array([[cosine, -sine], [sine, cosine]])
             transformed = (current @ rotation.T + offset).astype(np.float32)
-            distances, indices = cv2.batchDistance(transformed, reference, cv2.CV_32F,
-                                                    normType=cv2.NORM_L2SQR, K=1)
-            valid = distances[:, 0] < 0.25 ** 2
+            trans_norm2 = np.einsum('ij,ij->i', transformed, transformed)
+            d2 = trans_norm2[:, None] + ref_norm2[None, :] - 2.0 * (transformed @ reference.T)
+            indices = d2.argmin(axis=1)
+            min_d2 = d2[np.arange(len(transformed)), indices]
+            valid = min_d2 < 0.25 ** 2
             if np.count_nonzero(valid) < max(25, len(current) * 0.35):
                 return None
             q = transformed[valid]
-            r, n = reference[indices[valid, 0]], normal[indices[valid, 0]]
+            r, n = reference[indices[valid]], normal[indices[valid]]
             residual = (n * (q - r)).sum(axis=1)
             keep = np.abs(residual) <= max(0.018, np.quantile(np.abs(residual), 0.75))
             q, n, residual = q[keep], n[keep], residual[keep]
             if len(residual) < 25:
                 return None
             jacobian = np.column_stack((n[:, 0], n[:, 1], n[:, 1] * q[:, 0] - n[:, 0] * q[:, 1]))
-            delta, _, rank, singular = np.linalg.lstsq(jacobian, -residual, rcond=None)
-            if rank < 3 or singular[-1] < max(0.5, singular[0] * 0.07):
+            j64 = jacobian.astype(np.float64, copy=False)
+            r64 = residual.astype(np.float64, copy=False)
+            jtj = j64.T @ j64
+            eigvals = np.linalg.eigvalsh(jtj)
+            if eigvals[0] <= 0 or eigvals[2] <= 0:
                 return None
+            s_min, s_max = math.sqrt(float(eigvals[0])), math.sqrt(float(eigvals[2]))
+            if s_min < max(0.5, s_max * 0.07):
+                return None
+            delta = np.linalg.solve(jtj, -(j64.T @ r64))
             angle = float(delta[2])
             cosine, sine = math.cos(angle), math.sin(angle)
             offset = np.array([[cosine, -sine], [sine, cosine]]) @ offset + delta[:2]
@@ -382,21 +405,37 @@ class PlanningObstacleMemory(ConfirmedObstacleHits):
 
         # Only rays passing through a remembered cell supply evidence that it
         # opened up. Missing returns or rear occlusion supply no such evidence.
-        rays = points - self.sensor_offset
-        lengths = np.linalg.norm(rays, axis=1)
-        directions = rays / np.maximum(lengths[:, None], 1e-6)
-        steps = np.arange(0.05, self.RANGE_M, self.grid.resolution / 2)
-        samples = steps[None, :, None] * directions[:, None, :] + self.sensor_offset
-        valid = ((steps[None, :] < lengths[:, None] - 0.12) &
-                 (np.linalg.norm(samples, axis=2) <= self.RANGE_M))
-        x, y = self._cells(samples[valid], pose)
-        clear = np.zeros_like(hits, dtype=bool)
-        clear[y, x] = True
-        clear &= cv2.dilate(hits, self.neighbourhood) == 0
-        clear &= np.isfinite(self.observed)
-        self.clear_sweeps[~clear] = 0
-        self.clear_sweeps[clear] += 1
-        self.observed[self.clear_sweeps >= 4] = -math.inf
+        if np.any(np.isfinite(self.observed)):
+            ray_points = points[::2] if len(points) > 360 else points
+            rays = (ray_points - self.sensor_offset).astype(np.float32, copy=False)
+            lengths = np.linalg.norm(rays, axis=1)
+            keep_rays = lengths > 0.17
+            if np.any(keep_rays):
+                rays = rays[keep_rays]
+                lengths = lengths[keep_rays]
+                directions = rays / lengths[:, None]
+                steps = np.arange(0.05, self.RANGE_M, self.grid.resolution * 0.75, dtype=np.float32)
+                max_step = np.minimum(lengths - 0.12, self.RANGE_M)
+                ray_idx, step_idx = np.nonzero(steps[None, :] < max_step[:, None])
+                if len(ray_idx):
+                    offset32 = self.sensor_offset.astype(np.float32)
+                    samples = directions[ray_idx] * steps[step_idx, None] + offset32
+                    if np.any(self.sensor_offset != 0):
+                        samples = samples[np.einsum('ij,ij->i', samples, samples) <= self.RANGE_M ** 2]
+                    x, y = self._cells(samples, pose)
+                    clear = np.zeros_like(hits, dtype=bool)
+                    clear[y, x] = True
+                    clear &= cv2.dilate(hits, self.neighbourhood) == 0
+                    clear &= np.isfinite(self.observed)
+                    self.clear_sweeps[~clear] = 0
+                    self.clear_sweeps[clear] += 1
+                    self.observed[self.clear_sweeps >= 4] = -math.inf
+                else:
+                    self.clear_sweeps.fill(0)
+            else:
+                self.clear_sweeps.fill(0)
+        else:
+            self.clear_sweeps.fill(0)
         if not persist:
             self.observed[pose.stamp - self.observed > 0.75] = -math.inf
         return np.isfinite(self.observed)

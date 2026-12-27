@@ -477,6 +477,8 @@ class PhoneHandler(PreviewHandler):
             # MJPEG path so delayed ACKs do not hold a small JPEG tail.
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.connection.settimeout(1.5)
+            if hasattr(stream, 'note_consumer'):
+                stream.note_consumer()
             with stream.condition:
                 jpeg, stamp = stream.jpeg, stream.stamp
                 sequence = stream.sequence

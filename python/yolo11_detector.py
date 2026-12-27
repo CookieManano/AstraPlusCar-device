@@ -104,9 +104,8 @@ def letterbox(image, size=INPUT_SIZE):
 def preprocess(image, size=INPUT_SIZE):
     """Convert a BGR frame to the RGB NCHW float input expected by YOLO11."""
     padded, gain, pad = letterbox(image, size)
-    rgb = padded[:, :, ::-1]
-    tensor = rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
-    return np.ascontiguousarray(tensor[None]), gain, pad
+    tensor = cv2.dnn.blobFromImage(padded, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
+    return np.ascontiguousarray(tensor), gain, pad
 
 
 def decode(output, conf_threshold, iou_threshold, class_ids, image_shape,

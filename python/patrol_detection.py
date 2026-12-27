@@ -93,7 +93,7 @@ class DetectionWorker:
         return result
 
     def run(self):
-        while not self.stopping.wait(0.1):
+        while not self.stopping.wait(0.2):
             try:
                 positioner = self.positioner
                 sample = None

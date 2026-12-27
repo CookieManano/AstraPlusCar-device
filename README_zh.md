@@ -505,7 +505,7 @@ python3 python/test/diagnose_phone_stream.py --base-url http://192.168.8.204:808
 
 #### 正式手机服务管理
 
-正式目录为 `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python`。`astra-phone.service` 已安装，`python/start_phone.sh` 加载 Ascend 和 Orbbec 环境后运行 `/usr/local/miniconda3/bin/python main.py --mode phone`。**服务未设置开机自启**，重启后手动启动即可。
+正式目录为 `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python`。`astra-phone.service` 已安装并启用开机自启。`python/start_phone.sh` 加载 Ascend 和 Orbbec 环境后运行 `/usr/local/miniconda3/bin/python main.py --mode phone`。雷达首次连接在后台重试，状态和视频可以先上线；底盘运动仍需有效扫描。
 
 ```bash
 systemctl start astra-phone

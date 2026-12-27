@@ -5,6 +5,7 @@ This small adapter turns its scan lines into a useful health and distance check.
 """
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -109,7 +110,7 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
     summary = {'health': 'unknown', 'serial': None, 'raw_points': 0,
                'nonzero_distance_points': 0, 'points': 0,
                'nearest_mm': None, **{name: None for name in SECTORS}}
-    output_tail, pending = [], b''
+    output_tail, pending = deque(maxlen=8), b''
     started = last_report = time.monotonic()
     last_point = started
     deadline = started + seconds if seconds is not None else float('inf')
@@ -126,8 +127,9 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
                             **sector_distances(window)))
                 window.clear()
                 last_report = now
-            if seconds is None and now - last_point > 5:
-                raise RuntimeError('Lidar delivered no valid scan for 5 seconds: ' + ' | '.join(output_tail))
+            stall_limit = 2.5 if summary['points'] else 5.0
+            if seconds is None and now - last_point > stall_limit:
+                raise RuntimeError(f'Lidar delivered no valid scan for {stall_limit:g} seconds: ' + ' | '.join(output_tail))
             readable, _, _ = select.select([process.stdout], [], [], 0.1)
             if not readable:
                 if process.poll() is not None:
@@ -141,7 +143,7 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
             pending = lines.pop()[-8192:]
             for raw in lines:
                 line = raw.decode(errors='replace').strip()
-                output_tail = (output_tail + [line])[-8:]
+                output_tail.append(line)
                 if line.startswith('SLAMTEC LIDAR S/N:'):
                     summary['serial'] = line.split(':', 1)[1].strip()
                 elif 'Lidar health status' in line:
@@ -150,12 +152,16 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
                     if summary['health'] != 'OK':
                         raise RuntimeError(f'Lidar unhealthy: {line}')
                 match = POINT_PATTERN.search(line)
-                if match:
-                    summary['raw_points'] += 1
-                    summary['nonzero_distance_points'] += float(match.group(2)) > 0
-                point = parse_scan_point(line)
-                if point is None:
+                if not match:
                     continue
+                angle = float(match.group(1))
+                distance = float(match.group(2))
+                quality = int(match.group(3))
+                summary['raw_points'] += 1
+                summary['nonzero_distance_points'] += distance > 0
+                if distance <= 0 or quality <= 0:
+                    continue
+                point = ScanPoint(angle, distance, quality)
                 last_point = time.monotonic()
                 if assembler is not None:
                     sweep = assembler.add(point, last_point)
@@ -163,12 +169,13 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
                         scan_report(sweep)
                 window.append(point)
                 summary['points'] += 1
-                nearest = summary['nearest_mm']
-                summary['nearest_mm'] = min(nearest, point.distance_mm) if nearest else point.distance_mm
-                for name, distance in sector_distances((point,)).items():
-                    if distance is not None:
-                        nearest = summary[name]
-                        summary[name] = min(nearest, distance) if nearest is not None else distance
+                if seconds is not None:
+                    nearest = summary['nearest_mm']
+                    summary['nearest_mm'] = min(nearest, point.distance_mm) if nearest else point.distance_mm
+                    for name, sector_dist in sector_distances((point,)).items():
+                        if sector_dist is not None:
+                            nearest = summary[name]
+                            summary[name] = min(nearest, sector_dist) if nearest is not None else sector_dist
     finally:
         if process.poll() is None:
             try:
@@ -196,6 +203,8 @@ class LidarService:
         self.latest = None
         self.latest_scan = None
         self.updated_at = None
+        self.reconnect = False
+        self.retry_startup = False
         self.thread = Thread(target=self.run, name='lidar-scan', daemon=True)
 
     def publish(self, summary):
@@ -239,14 +248,28 @@ class LidarService:
         return None
 
     def run(self):
-        try:
-            collect_scan(self.sdk, self.port, self.baudrate, None, self.stopping, self.publish, self.publish_scan)
-        except Exception as exc:
-            self.error = exc
-            self.report(f'Lidar failed: {exc}')
+        while not self.stopping.is_set():
+            try:
+                collect_scan(self.sdk, self.port, self.baudrate, None, self.stopping, self.publish, self.publish_scan)
+                return
+            except Exception as exc:
+                with self.lock:
+                    self.latest_scan = None
+                    self.latest = None
+                    self.updated_at = None
+                self.ready.clear()
+                self.error = exc
+                self.report(f'Lidar failed: {exc}')
+                if not self.reconnect or self.stopping.wait(1.0):
+                    return
+                self.error = None
 
-    def start(self):
+    def start(self, *, wait_for_scan=True):
+        self.reconnect = not wait_for_scan
+        self.retry_startup = self.reconnect
         self.thread.start()
+        if not wait_for_scan:
+            return
         deadline = time.monotonic() + 7
         while not self.ready.wait(0.1):
             if self.error or time.monotonic() >= deadline:

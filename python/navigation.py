@@ -950,7 +950,7 @@ class Navigator:
                 self.replan_required = True
                 self.next_replan = 0.0
                 return 'running', False
-            angular = min(0.30, max(0.18, remaining_turn * 0.65))
+            angular = min(0.38, max(0.24, remaining_turn * 0.80))
             action = Velocity(0, 90, -self.escape_turn_dir * angular)
             self.status_message = '遇障转向重试中'
             if action != self.last_motion:
@@ -1556,8 +1556,8 @@ class Navigator:
                     not self.rotation_clear(pose, speed)):
                 return self.wait_for_route(arbiter, grid, position, 'Turning clearance unavailable', speed=speed)
             self.turning = True
-            max_turn = max(0.18, 0.30 * speed / 100)
-            angular = min(max_turn, max(0.10, abs(bearing) * 0.65))
+            max_turn = max(0.28, 0.42 * speed / 100)
+            angular = min(max_turn, max(0.14, abs(bearing) * 0.80))
             # Existing chassis interprets negative angular rate as CCW.
             action = Velocity(0, 90, -math.copysign(angular, bearing))
         else:
@@ -1580,6 +1580,8 @@ class Navigator:
             velocity = min(cruise, max(min(cruise, 60), cruise * slow_distance / 0.50))
             if tight:
                 velocity = min(velocity, cruise * 0.80)
+            if self.proactive_plan is not None:
+                velocity = min(velocity, cruise * 0.55)
             velocity *= max(0.55, math.cos(bearing))
             velocity = min(velocity, cruise * self._radar_speed_factor(readings))
             for factor in (1.0, 0.65, 0.40, 0.22):

@@ -505,7 +505,7 @@ This script issues only GET requests, reading video and status once per second w
 
 #### Manage the official phone service
 
-The official directory is `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python`. `astra-phone.service` is installed; `python/start_phone.sh` loads the Ascend and Orbbec environments before running `/usr/local/miniconda3/bin/python main.py --mode phone`. **The service is not enabled at boot**; start it manually after reboot.
+The vehicle starts `astra-phone.service` at boot from `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python`. `python/start_phone.sh` loads the Ascend and Orbbec environments before running `/usr/local/miniconda3/bin/python main.py --mode phone`. Status and video can become available while the lidar retries its initial connection. Chassis motion requires a fresh scan.
 
 ```bash
 systemctl start astra-phone
