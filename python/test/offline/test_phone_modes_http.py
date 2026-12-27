@@ -24,9 +24,10 @@ class PhoneModesHttpTest(unittest.TestCase):
         grid = GridMap.load_theoretical()
         chassis = SimulatedChassis(grid)
         first, second = (SimulatedCamera(source, chassis) for source in ('astra', 'orange_pi'))
-        navigator = Navigator(grid, chassis.pose, chassis.obstacle_clear, max_speed_mm_s=350,
-                              patrol_points=((5.8, 2.5), (5.4, 2.1)), detector=SimulatedDetector(),
-                              dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear)
+        navigator = Navigator(grid, chassis.localized_pose, chassis.obstacle_clear, max_speed_mm_s=350,
+                              patrol_points=((5.8, 2.5), (5.4, 2.1)), detector=SimulatedDetector(map_id=grid.map_id),
+                              dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear,
+                              reset_localization=chassis.reset_localization)
         with TemporaryDirectory() as directory, ExitStack() as cleanup:
             snapshots, secondary = (SnapshotWriter(camera, directory, lambda _: None) for camera in (first, second))
             for writer in (snapshots, secondary):
@@ -63,9 +64,26 @@ class PhoneModesHttpTest(unittest.TestCase):
                 data = None if body is None else json.dumps(body).encode()
                 return urlopen(Request(base + path, data=data, headers={'Content-Type': 'application/json'}), timeout=3)
 
+            for page_path in ('/', '/preview'):
+                with request(page_path) as page:
+                    self.assertEqual(page.headers['Content-Type'], 'text/html; charset=utf-8')
+                    html = page.read().decode('utf-8')
+                    self.assertIn('/api/v1/camera/stream.mjpg?source=astra&amp;fps=15', html)
+                    self.assertIn('/api/v1/camera/stream.mjpg?source=orange_pi&amp;fps=15', html)
+                    self.assertIn('astra-overlay', html)
+                    self.assertIn('/api/v1/detection', html)
+
+
             def status():
                 with request('/api/v1/status') as response:
                     return json.load(response)
+
+            with request('/api/v1/detection') as response:
+                detection = json.load(response)
+                self.assertTrue(detection['available'])
+                self.assertTrue(detection['ready'])
+                self.assertIsInstance(detection['boxes'], list)
+                self.assertIsInstance(detection['messages'], dict)
 
             def post(path, body):
                 with request(path, body) as response:
@@ -81,6 +99,7 @@ class PhoneModesHttpTest(unittest.TestCase):
                 current = status()
             self.assertTrue(all(camera['status'] == 'live' for camera in current['cameras'].values()))
             self.assertEqual(current['map']['mapId'], grid.map_id)
+            self.assertTrue(current['map']['patrolRouteConfigured'])
             self.assertTrue(current['modelReady'])
             for source, expected in (('astra', (89, 60, 22)), ('orange_pi', (35, 73, 103))):
                 with request('/api/v1/camera/frame.jpg?source=' + source) as frame:
@@ -124,7 +143,10 @@ class PhoneModesHttpTest(unittest.TestCase):
             self.assertEqual(post('/api/v1/autonomy/stop', identity)['state'], 'stopped')
 
             patrol = {'bootId': current['bootId'], 'operationId': 'patrol-http'}
-            self.assertEqual(post('/api/v1/autonomy/start', {**patrol, 'kind': 'patrol', 'mapId': grid.map_id})['state'], 'armed')
+            armed = post('/api/v1/autonomy/start', {**patrol, 'kind': 'patrol', 'mapId': grid.map_id})
+            self.assertEqual(armed['state'], 'armed')
+            self.assertEqual(armed['goal'], {'x': 5.8, 'y': 2.5})
+            self.assertGreaterEqual(len(armed['path']), 2)
             deadline = time.monotonic() + 3
             event = None
             while time.monotonic() < deadline and event is None:
@@ -134,6 +156,10 @@ class PhoneModesHttpTest(unittest.TestCase):
             self.assertIsNotNone(event)
             self.assertEqual(event['operationId'], patrol['operationId'])
             self.assertEqual(event['label'], 'simulated')
+            with request('/api/v1/detection') as response:
+                detection = json.load(response)
+            self.assertEqual(detection['mapId'], grid.map_id)
+            self.assertEqual(detection['boxes'][0]['position'], {'x': 6.4, 'y': 2.7})
             self.assertEqual(post('/api/v1/autonomy/stop', patrol)['state'], 'stopped')
             self.assertFalse(status()['moving'])
             late = {'bootId': current['bootId'], 'operationId': 'cancelled-http'}
@@ -143,6 +169,24 @@ class PhoneModesHttpTest(unittest.TestCase):
                                                 'goal': {'x': 5.4, 'y': 2.1}})
             self.assertEqual(error.exception.code, 409)
             self.assertIn('sessionId', post('/api/v1/control/session', {}))
+
+            position_reset = {'bootId': current['bootId'], 'controlEpoch': 0,
+                              'positionHint': {'x': 5.5, 'y': 2.5}}
+            self.assertTrue(status()['map']['localizationResetAvailable'])
+            for reset_body in (position_reset, {'bootId': current['bootId'], 'controlEpoch': 1}):
+                reset = post('/api/v1/localization/reset', reset_body)
+                self.assertTrue(reset['reset'])
+                self.assertEqual(reset['controlEpoch'], reset_body['controlEpoch'] + 1)
+                current = status()
+                self.assertIsNone(current['map']['pose'])
+                self.assertFalse(current['moving'])
+                self.assertFalse(current['controlBusy'])
+                with request('/api/v1/camera/frame.jpg?source=astra') as response:
+                    self.assertEqual(response.status, 200)
+                deadline = time.monotonic() + 3
+                while status()['map']['pose'] is None and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertIsNotNone(status()['map']['pose'])
 
             def disconnected_camera():
                 raise RuntimeError('simulated USB camera disconnected')

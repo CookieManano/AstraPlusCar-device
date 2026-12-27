@@ -17,6 +17,138 @@ from navigation import NavigationError
 from voice_semantics import VoiceError, VoiceSemantics
 
 
+DUAL_PAGE = """<!doctype html>
+<html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AstraPlusCar 双摄像头</title>
+<style>
+body{margin:0;background:#111;color:#eee;font:16px system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:1rem}
+header{display:flex;gap:1rem;align-items:baseline;flex-wrap:wrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,32rem),1fr));gap:1rem}
+section{background:#1b2028;border-radius:.6rem;padding:.75rem}
+h2{margin:.2rem 0 .6rem;font-size:1.05rem}
+img{display:block;width:100%;height:auto;background:#000;border-radius:.3rem}
+.video{position:relative}
+.video img{display:block;width:100%;height:auto}
+.video canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.status{font-size:.85rem;color:#9ab;margin:.4rem 0}
+.status.live{color:#7ee0a1}
+a{color:#9df}
+</style>
+<main>
+<header><h1 style="font-size:1.3rem">AstraPlusCar 双摄像头</h1>
+<span class="status" id="summary">读取车辆状态中…</span></header>
+<div class="grid">
+<section>
+<h2>Astra+ 前向摄像头 · YOLO11 人物识别</h2>
+<div class="video">
+<img id="astra-image" src="/api/v1/camera/stream.mjpg?source=astra&amp;fps=15" alt="Astra+ 实时画面">
+<canvas id="astra-overlay" width="1280" height="720"></canvas>
+</div>
+<p class="status" id="astra-status">等待画面…</p>
+<p class="status" id="astra-detection">人物识别：读取中…</p>
+<p><a href="/api/v1/camera/frame.jpg?source=astra" target="_blank" rel="noopener">保存当前帧</a></p>
+</section>
+<section>
+<h2>Orange Pi USB 辅助摄像头</h2>
+<img src="/api/v1/camera/stream.mjpg?source=orange_pi&amp;fps=15" alt="Orange Pi USB 实时画面">
+<p class="status" id="orange_pi-status">等待画面…</p>
+<p class="status">该路仅显示视频，不运行人物识别。</p>
+<p><a href="/api/v1/camera/frame.jpg?source=orange_pi" target="_blank" rel="noopener">保存当前帧</a></p>
+</section>
+</div>
+<p class="status">只读预览；每路限 15 FPS，车辆控制不受影响。人物框来自 Astra+ 前向画面的 YOLO11n 检测结果。</p>
+</main>
+<script>
+const canvas = document.getElementById('astra-overlay');
+const context = canvas.getContext('2d');
+function clearBoxes() {
+  context.clearRect(0, 0, canvas.width, canvas.height);
+}
+function drawBoxes(boxes) {
+  clearBoxes();
+  context.font = 'bold 20px system-ui, sans-serif';
+  context.lineWidth = 4;
+  for (const entry of boxes || []) {
+    const box = entry.box || [];
+    if (box.length !== 4) continue;
+    const x1 = box[0] * canvas.width;
+    const y1 = box[1] * canvas.height;
+    const x2 = box[2] * canvas.width;
+    const y2 = box[3] * canvas.height;
+    const label = entry.label + ' ' + Math.round(entry.confidence * 100) + '%';
+    context.strokeStyle = '#48EAB0';
+    context.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const textWidth = context.measureText(label).width;
+    const textY = Math.max(0, y1 - 30);
+    context.fillStyle = 'rgba(0, 0, 0, 0.75)';
+    context.fillRect(x1, textY, textWidth + 12, 30);
+    context.fillStyle = '#48EAB0';
+    context.fillText(label, x1 + 6, textY + 22);
+  }
+}
+async function refreshStatus() {
+  try {
+    const response = await fetch('/api/v1/status', {cache: 'no-store'});
+    if (!response.ok) throw new Error('状态接口 ' + response.status);
+    const data = await response.json();
+    for (const name of ['astra', 'orange_pi']) {
+      const camera = data.cameras ? data.cameras[name] : (name === 'astra' ? data.camera : null);
+      const label = document.getElementById(name + '-status');
+      if (!camera) { label.textContent = '状态未知'; continue; }
+      label.textContent = camera.status === 'live'
+        ? 'LIVE · ' + camera.age_ms + ' ms 前'
+        : camera.status;
+      label.className = 'status ' + camera.status;
+    }
+    document.getElementById('summary').textContent =
+      '车辆模式：' + data.mode + ' · 模型：' + (data.modelReady ? '在线' : '离线') +
+      ' · 控制：' + (data.controlBusy ? '使用中' : '空闲');
+  } catch (error) {
+    document.getElementById('summary').textContent = '状态更新失败：' + error.message;
+  }
+}
+async function refreshDetection() {
+  try {
+    const response = await fetch('/api/v1/detection', {cache: 'no-store'});
+    if (!response.ok) throw new Error('识别接口 ' + response.status);
+    const data = await response.json();
+    const label = document.getElementById('astra-detection');
+    if (!data.available) {
+      clearBoxes();
+      label.textContent = '人物识别：未配置';
+      label.className = 'status';
+      return;
+    }
+    if (!data.ready) {
+      clearBoxes();
+      label.textContent = '人物识别：暂不可用';
+      label.className = 'status';
+      return;
+    }
+    const boxes = data.boxes || [];
+    drawBoxes(boxes);
+    if (boxes.length) {
+      const messages = Object.values(data.messages || {});
+      label.textContent = '人物识别：' + (messages[0] || ('检测到 ' + boxes.length + ' 人'));
+      label.className = 'status live';
+    } else {
+      label.textContent = '人物识别：未检测到人员';
+      label.className = 'status';
+    }
+  } catch (error) {
+    clearBoxes();
+    document.getElementById('astra-detection').textContent = '人物识别：连接中断';
+  }
+}
+refreshStatus();
+setInterval(refreshStatus, 1000);
+refreshDetection();
+setInterval(refreshDetection, 250);
+</script></html>""".encode('utf-8')
+
+
 class PhoneError(Exception):
     def __init__(self, status, code, message):
         self.status, self.code, self.message = status, code, message
@@ -102,7 +234,19 @@ class PhoneControl:
                         raise PhoneError(503, 'motion_fault', f'底盘通信自检失败，无法解除锁定: {exc}')
                 return {'motionFault': False}
             if kind == 'localization_reset':
+                if 'bootId' in data and data['bootId'] != self.boot_id:
+                    raise PhoneError(409, 'boot_expired', 'Vehicle restarted or bootId is invalid')
+                if 'controlEpoch' in data and (type(data['controlEpoch']) is not int or
+                                                data['controlEpoch'] != self.autonomy.control_epoch):
+                    raise PhoneError(409, 'control_epoch_expired', 'Control epoch changed')
                 seed = None
+                hint = data.get('positionHint')
+                if 'positionHint' in data:
+                    if (not isinstance(hint, dict) or
+                            not all(type(hint.get(k)) in (int, float) and math.isfinite(hint[k]) for k in ('x', 'y')) or
+                            any(k in data for k in ('x', 'y', 'yawDeg'))):
+                        raise PhoneError(400, 'invalid_pose', 'Provide finite positionHint x and y without yaw')
+                    seed = (float(hint['x']), float(hint['y']))
                 if any(k in data for k in ('x', 'y', 'yawDeg')):
                     if not all(type(data.get(k)) in (int, float) and math.isfinite(data[k]) for k in ('x', 'y', 'yawDeg')):
                         raise PhoneError(400, 'invalid_pose', 'x, y and yawDeg must all be finite numbers')
@@ -110,13 +254,17 @@ class PhoneControl:
                 navigator = self.autonomy.navigator
                 if navigator is None or getattr(navigator, 'reset_localization', None) is None:
                     raise PhoneError(503, 'localization_unavailable', 'Localization reset is unavailable')
+                if hint is not None and not navigator.grid.in_bounds(navigator.grid.cell(*seed)):
+                    raise PhoneError(400, 'invalid_pose', 'Position hint is outside the map')
+                self.stop_cutoff = time.monotonic()
+                self.autonomy.control_epoch += 1
                 self.autonomy.cancel(arbiter)
                 self.session = self.active_id = None
                 self.lease_until = 0
                 self.seen = {}
                 arbiter.handle(Command('space', 'phone'))
                 navigator.reset_localization(seed)
-                return {'reset': True}
+                return {'reset': True, 'controlEpoch': self.autonomy.control_epoch}
             if kind == 'autonomy_stop' and data.get('force') is True:
                 stop_id = data.get('stopId')
                 if isinstance(stop_id, str) and stop_id in self.autonomy.stop_results:
@@ -250,6 +398,19 @@ class PhoneControl:
                 payload['simulation'] = True
             return payload
 
+    def detection_status(self):
+        navigator = getattr(self.autonomy, 'navigator', None)
+        detector = getattr(navigator, 'detector', None) if navigator is not None else None
+        snapshot = getattr(detector, 'snapshot', None)
+        if not callable(snapshot):
+            return {'available': False, 'ready': False, 'age_ms': None,
+                    'boxes': [], 'messages': {}}
+        try:
+            return snapshot()
+        except Exception:
+            return {'available': False, 'ready': False, 'age_ms': None,
+                    'boxes': [], 'messages': {}}
+
 
 class PhoneHandler(PreviewHandler):
     def _json(self, status, payload):
@@ -266,6 +427,14 @@ class PhoneHandler(PreviewHandler):
             self._json(exc.status, {'ok': False, 'code': exc.code, 'message': exc.message})
         else:
             self._json(503, {'ok': False, 'code': 'service_unavailable', 'message': str(exc)})
+
+    def _html(self, page):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(page)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(page)
 
     def _source(self, source):
         if source not in ('astra', 'orange_pi'):
@@ -284,6 +453,9 @@ class PhoneHandler(PreviewHandler):
     def do_GET(self):
         route = urlsplit(self.path)
         path = route.path
+        if path in ('/', '/preview') and getattr(self.server, 'dual_camera', False):
+            self._html(DUAL_PAGE)
+            return
         if path == '/api/v1/status':
             payload = preview_status(self.server.stream, self.server.lidar)
             if self.server.dual_camera:
@@ -293,6 +465,8 @@ class PhoneHandler(PreviewHandler):
                     for source, stream in self.server.camera_streams.items()}
             payload.update(self.server.control.status())
             self._json(200, payload)
+        elif path == '/api/v1/detection':
+            self._json(200, self.server.control.detection_status())
         elif path == '/api/v1/camera/frame.jpg':
             try:
                 stream = self._query_stream(route.query)
