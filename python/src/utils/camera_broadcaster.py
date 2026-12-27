@@ -24,7 +24,7 @@ class CameraBroadcaster:
         self.depth_mailbox = None
         if self.depth_fps is not None:
             from depth_assist import DepthMailbox
-            self.depth_mailbox = DepthMailbox()
+            self.depth_mailbox = DepthMailbox(self.width * self.height * 3 if self.jpeg_only else 0)
         self.jpeg_length = Value('i', 0, lock=False)
         self.stop_sign = Value(c_bool, False)
         self.frame_lock = Lock()
@@ -86,15 +86,18 @@ class CameraBroadcaster:
                 frames = pipeline.wait_for_frames(200)
                 received_at = time.monotonic()
                 color_frame = frames.get_color_frame() if frames is not None else None
+                jpeg = None
                 if self.jpeg_only and color_frame is not None:
-                    last_frame = self.publish_jpeg(sender, frame_to_jpeg(color_frame))
-                if depth_enabled and frames is not None and self.depth_mailbox.requested.is_set():
+                    jpeg = frame_to_jpeg(color_frame)
+                    last_frame = self.publish_jpeg(sender, jpeg)
+                if depth_enabled and frames is not None and (self.depth_mailbox.requested.is_set() or
+                        (self.depth_mailbox.color_requested is not None and self.depth_mailbox.color_requested.is_set())):
                     try:
                         depth_frame = frames.get_depth_frame()
                         if depth_frame is not None:
                             if depth_params is None:
                                 depth_params = pipeline.get_camera_param()
-                            self.depth_mailbox.publish(depth_frame, depth_params, received_at)
+                            self.depth_mailbox.publish(depth_frame, depth_params, received_at, color_frame, jpeg)
                     except Exception:
                         depth_enabled = False
                         log.exception('Depth shadow capture disabled; RGB capture continues')

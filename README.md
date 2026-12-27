@@ -95,7 +95,7 @@ On `Ctrl+C`, `SIGTERM`, `SIGHUP`, or input disconnection, the main program **sto
 | Lane following: LF | Enter `LF` in `cmd` | Automatic AI lane following | `weights/lfnet.om` (provide separately) |
 | Target tracking: Tracking | Enter `Tracking` in `cmd` | Automatic AI target tracking | `weights/tracking.om` (provide separately) |
 | Mobile remote control | `--mode phone` | HarmonyOS app | Phone on the same WLAN |
-| Map navigation and patrol | `--mode phone` | Select an app destination or start patrol | Hardware-free simulation available. Vehicle map, lidar and chassis calibration are pending, along with a patrol detector model. |
+| Map navigation and patrol | `--mode phone` | Select an app destination or start patrol | Hardware-free simulation available. Patrol person detection uses `weights/yolo11n.om` (YOLO11n); `patrol_points` still require field confirmation. |
 | Named-place voice navigation | Voice mode on the app, using `/api/v1/voice/parse` when needed | Commands such as “去门口拍照” or “回家” | Shared place catalog, current map, optional semantic model |
 | RGB-D room scan | `--mode scan` + `rgbd_scan.py` | Record paired color/depth frames | Astra+ RGB-D and Q8/USB camera |
 | Voice driving | `--mode voice` or `--voice` | Short Chinese phrases | Vosk + microphone + Chinese model |
@@ -139,11 +139,11 @@ In `cmd` mode, enter a scene name and press Enter; names are case-sensitive:
 
 `easy` automatically enters `Helper` after startup; it does not start `LF`. Keyboard motion keys or Space can take over and end AI control at any time. To resume AI, exit and restart `easy`, or enter the scene name again in `cmd`. Starting a new scene first stops the vehicle and ends the old scene.
 
-Model status: `yolo.om` is provided, with loading and photo inference validated on the vehicle. `lfnet.om` and `tracking.om` must still be provided and accepted separately. They serve different purposes; renaming `yolo.om` cannot replace them. `Helper` does not currently load the auxiliary classification model `cls.om`.
+Model status: `yolo.om` is provided, with loading and photo inference validated on the vehicle. `lfnet.om` and `tracking.om` must still be provided and accepted separately. They serve different purposes; renaming `yolo.om` cannot replace them. `Helper` does not currently load the auxiliary classification model `cls.om`. The patrol person detector is `weights/yolo11n.om` (YOLO11n, COCO `person`, pyACL inference); it is deployed and `modelReady=true` has been verified. It does not identify registered people; deployment and limits are documented in [Patrol YOLO11 person detection](docs/PATROL_YOLO11.md).
 
 ### 2.4 Mobile remote control (phone)
 
-`--mode phone` automatically starts the camera and lidar and listens on `0.0.0.0:8080`. With the phone and vehicle on the same WLAN, connect the app to `http://<小车地址>:8080` to view video, three-direction lidar, and the capture gallery.
+`--mode phone` automatically starts the camera and lidar and listens on `0.0.0.0:8080`. With the phone and vehicle on the same WLAN, connect the app to `http://<小车地址>:8080` to view video, three-direction lidar, and the capture gallery. The same address (or `/preview`) also serves a read-only browser page with both the Astra+ and USB camera feeds, limited to 15 FPS per stream. The Astra+ view overlays live YOLO11n person boxes, count and confidence; the USB assistance view is video-only and is not inferred.
 
 Key design points:
 
@@ -631,6 +631,7 @@ AstraPlusCar/                         # Workspace root, not a Git repository
 │   │   ├── navigation_cli.py         # Coordinate-task command and reconnect handling
 │   │   ├── static_navigation_check.py # Stationary localization/planning diagnostic
 │   │   ├── patrol_detection.py       # Patrol detector worker and events
+│   │   ├── yolo11_detector.py        # YOLO11n pyACL person detection and patrol factory
 │   │   ├── voice_semantics.py        # Natural-language plan validation and provider client
 │   │   ├── phone_simulation.py       # Hardware-free production HTTP service
 │   │   ├── chassis_guard.py / power_monitor.py  # Motion watchdog and battery limits
@@ -649,7 +650,7 @@ AstraPlusCar/                         # Workspace root, not a Git repository
 │   │   │   ├── scenes/               # Manual, Helper, LF, Tracking scenes
 │   │   │   ├── models/               # Ascend model wrappers and postprocessing
 │   │   │   └── utils/                # Chassis, camera broadcast, logs, ACL tools
-│   │   ├── weights/                  # yolo.om; configure other models separately
+│   │   ├── weights/                  # yolo.om and yolo11n.om; configure other models separately
 │   │   ├── capture/                  # Default capture output
 │   │   ├── logs/                     # Runtime logs
 │   │   └── test/

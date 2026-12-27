@@ -14,6 +14,13 @@ from phone_mode import PhoneControl, PhoneService
 from src.actions import Stop
 
 
+# Representative points inside the surveyed activity polygon, sequenced only for simulation.
+SIMULATED_PATROL_POINTS = (
+    (6.4, 2.2), (7.55, 0.75), (3.95, 0.7), (0.65, 1.5), (1.45, 2.0), (2.6, 2.8),
+    (3.9, 3.9), (2.6, 4.2), (4.3, 5.2), (2.3, 5.0), (1.7, 5.85),
+)
+
+
 class SimulatedChassis:
     def __init__(self, grid, initial=(5.5, 2.5, 0.0), clock=time.monotonic):
         self.grid, self.clock = grid, clock
@@ -129,8 +136,9 @@ class SimulatedLidar:
 
 class SimulatedDetector:
     """One deliberately synthetic event per patrol; no model or class choice implied."""
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, map_id=None):
         self.clock = clock
+        self.map_id = map_id
         self.reset()
 
     def reset(self):
@@ -139,6 +147,14 @@ class SimulatedDetector:
 
     def ready(self):
         return True
+
+    def snapshot(self):
+        result = {'available': True, 'ready': True, 'age_ms': 0, 'boxes': [], 'messages': {}}
+        if self.map_id and 0.5 <= self.clock() - self.started < 15:
+            result.update(mapId=self.map_id, boxes=[{'label': 'person', 'confidence': 0.87,
+                          'box': [0.58, 0.21, 0.78, 0.88], 'position': {'x': 6.4, 'y': 2.7}}],
+                          messages={'person': '模拟检测到 1 人'})
+        return result
 
     def poll(self):
         if not self.sent and self.clock() - self.started >= 0.5:
@@ -153,7 +169,7 @@ def run_simulation(args):
     primary = SimulatedCamera('astra', chassis)
     secondary = SimulatedCamera('orange_pi', chassis)
     navigator = Navigator(grid, chassis.localized_pose, chassis.obstacle_clear, max_speed_mm_s=350,
-                          patrol_points=((5.8, 2.5), (5.4, 2.1)), detector=SimulatedDetector(),
+                          patrol_points=SIMULATED_PATROL_POINTS, detector=SimulatedDetector(map_id=grid.map_id),
                           dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear,
                           reset_localization=chassis.reset_localization,
                           localization_quality=lambda: 'absolute' if chassis.localized_pose() else 'unavailable')

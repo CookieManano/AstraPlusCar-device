@@ -10,8 +10,10 @@ import unittest
 import cv2
 import numpy as np
 
-from depth_assist import DepthAssist, DepthEvidence, DepthFrame, DepthMailbox, DepthPoseBuffer, DepthProjector, DepthSettings
+from depth_assist import (DepthAssist, DepthColorPair, DepthEvidence, DepthFrame, DepthMailbox,
+                          DepthPoseBuffer, DepthProjector, DepthSettings)
 from navigation import GridMap, Pose
+from patrol_position import PatrolPosition
 from src.utils.camera_broadcaster import CameraBroadcaster
 
 
@@ -261,3 +263,55 @@ def depth_frame():
 
 def publish_child(mailbox):
     mailbox.publish(depth_frame(), camera_params(), time.monotonic())
+
+
+class PatrolPositionTest(unittest.TestCase):
+    def test_rgbd_box_projects_to_world_with_vehicle_heading(self):
+        stamp = time.monotonic()
+        pose = Pose(2., 3., np.pi / 2, stamp)
+        mailbox = DepthMailbox(65536)
+        projector = PatrolPosition(mailbox, DepthSettings.from_config(SETTINGS), lambda: pose, 'test-map')
+        params = camera_params()
+        params.rgb_intrinsic = params.depth_intrinsic
+        params.rgb_distortion = params.depth_distortion
+        params.transform = SimpleNamespace(rot=np.eye(3).ravel(), trans=[0, 0, 0])
+        depth = depth_frame()
+        depth.get_data.return_value = np.full((480, 640), 1200, dtype='<u2')
+        color = depth_frame()
+        jpeg = cv2.imencode('.jpg', np.zeros((480, 640, 3), dtype=np.uint8))[1].tobytes()
+        mailbox.request_color()
+        mailbox.publish(depth, params, stamp, color, jpeg)
+        image, pair, sampled_pose = projector.sample(0)
+        self.assertEqual(image.shape, (480, 640, 3))
+        boxes = [{'label': 'person', 'confidence': 0.9, 'box': [0.3, 0.05, 0.7, 0.45]}]
+        projector.locate(pair, sampled_pose, boxes)
+        self.assertEqual(boxes[0]['position'], {'x': 2., 'y': 4.2})
+        self.assertIsNone(projector.sample(stamp))
+        skewed = PatrolPosition(mailbox, projector.settings, lambda: Pose(2., 3., 0., stamp - .3), 'test-map')
+        skewed_image, skewed_pair, stale_pose = skewed.sample(0)
+        self.assertEqual(skewed_image.shape, image.shape)
+        self.assertIsNone(stale_pose)
+        boxes = [{'label': 'person', 'confidence': 0.9, 'box': [0.3, 0.05, 0.7, 0.45]}]
+        skewed.locate(skewed_pair, stale_pose, boxes)
+        self.assertIsNone(skewed.positioned())
+        skewed.pose_source = lambda: pose
+        self.assertEqual(skewed.positioned()[1][0]['position'], {'x': 2., 'y': 4.2})
+        color.get_timestamp.return_value = 300
+        depth.get_timestamp.return_value = 200
+        color.get_system_timestamp_us.return_value = 300000
+        depth.get_system_timestamp_us.return_value = 200000
+        mailbox.publish(depth, params, time.monotonic(), color, jpeg)
+        self.assertIsNone(projector.sample(stamp))
+        depth.get_timestamp.return_value = 220
+        depth.get_system_timestamp_us.return_value = 280000
+        mailbox.publish(depth, params, time.monotonic(), color, jpeg)
+        self.assertIsNotNone(projector.sample(stamp))
+
+    def test_missing_depth_keeps_person_box_without_map_position(self):
+        stamp = time.monotonic()
+        depth = DepthFrame(np.zeros((240, 320), dtype=np.uint16), stamp, 1., CALIBRATION)
+        calibration = (640., 480., *CALIBRATION, *np.eye(3).ravel(), 0., 0., 0.)
+        projector = PatrolPosition(None, DepthSettings.from_config(SETTINGS), lambda: None, 'test-map')
+        boxes = [{'label': 'person', 'confidence': 0.9, 'box': [0.3, 0.05, 0.7, 0.45]}]
+        projector.locate(DepthColorPair(depth, b'', calibration), Pose(0, 0, 0, stamp), boxes)
+        self.assertNotIn('position', boxes[0])

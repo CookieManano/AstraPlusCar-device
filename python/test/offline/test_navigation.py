@@ -8,7 +8,7 @@ from multiprocessing import get_context
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -590,6 +590,33 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(self.phone.status()['autonomy']['state'], 'failed')
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
         self.assertEqual(self.request('renew', 'patrol-exp')['state'], 'failed')
+
+    def test_patrol_plans_first_leg_and_rechecks_later_waypoint(self):
+        first, second = self.navigator.patrol_points
+        self.chassis.set_obstacles([second])
+        armed = self.request('start', 'patrol-blocked', kind='patrol', mapId=self.grid.map_id)
+        self.assertEqual(armed['goal'], {'x': first[0], 'y': first[1]})
+        self.advance(15, identifier='patrol-blocked')
+        result = self.phone.status()
+        self.assertEqual(result['autonomy']['code'], 'goal_unreachable')
+        self.assertEqual(result['autonomy']['state'], 'failed')
+        self.assertFalse(result['moving'])
+
+    def test_patrol_lease_is_renewed_while_first_leg_plans(self):
+        first = self.navigator.patrol_points[0]
+        future = Future()
+        self.navigator.planner_executor = Mock()
+        self.navigator.planner_executor.submit.return_value = future
+        armed = self.request('start', 'patrol-planning', kind='patrol', mapId=self.grid.map_id)
+        self.assertEqual(armed['state'], 'armed')
+        self.assertEqual(armed['path'], [])
+        self.advance(1.6, identifier='patrol-planning')
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertFalse(self.phone.status()['moving'])
+        self.navigator.planner_executor.submit.assert_called_once()
+        future.set_result([first])
+        self.advance(.2, identifier='patrol-planning')
+        self.assertTrue(self.phone.status()['moving'])
 
     def test_voice_navigation_lease_stops_and_cannot_restart(self):
         result = self.request('start', 'voice', kind='navigation', mapId=self.grid.map_id,
@@ -1498,6 +1525,33 @@ class DetectorTest(unittest.TestCase):
         fail = True
         wait_until(lambda: not worker.ready())
         self.assertFalse(worker.ready())
+
+    def test_detector_snapshot_contains_latest_boxes(self):
+        class Camera:
+            def read(self):
+                return np.zeros((16, 16, 3), np.uint8), time.monotonic()
+
+            def check_fresh(self):
+                pass
+
+        def infer(_frame):
+            infer.last_detections = [{'label': 'person', 'confidence': 0.9,
+                                      'box': [0.1, 0.2, 0.3, 0.4]}]
+            return [('person', 'found')]
+
+        worker = DetectionWorker(Camera(), infer, lambda _: None)
+        self.addCleanup(worker.close)
+        worker.start()
+        deadline = time.monotonic() + 2
+        while not worker.ready() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        snapshot = worker.snapshot()
+        self.assertTrue(snapshot['available'])
+        self.assertTrue(snapshot['ready'])
+        self.assertIsNotNone(snapshot['age_ms'])
+        self.assertEqual(snapshot['boxes'], [{'label': 'person', 'confidence': 0.9,
+                                              'box': [0.1, 0.2, 0.3, 0.4]}])
+        self.assertEqual(snapshot['messages'], {'person': 'found'})
 
 
 if __name__ == '__main__':

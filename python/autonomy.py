@@ -80,7 +80,7 @@ class AutonomousTasks:
         snapshot['controlEpoch'] = self.control_epoch
         snapshot['targetSpeed'] = self.speed
         snapshot['updateSequence'] = self.renew_sequence
-        if self.operation['kind'] == 'navigation' and self.busy and self.navigator is not None:
+        if self.busy and self.navigator is not None:
             dest = self.navigator.destination
             if dest is not None:
                 snapshot['goal'] = {'x': round(dest[0], 3), 'y': round(dest[1], 3)}
@@ -94,6 +94,8 @@ class AutonomousTasks:
                 pose = self.navigator.pose()
                 points = ([(pose.x, pose.y)] if pose is not None else []) + list(path)
                 snapshot['path'] = [{'x': round(x, 3), 'y': round(y, 3)} for x, y in points]
+            elif self.operation['kind'] == 'patrol':
+                snapshot['path'] = []
             snapshot['phase'] = self.navigator.phase() if hasattr(self.navigator, 'phase') else 'tracking'
             local_path = getattr(self.navigator, 'local_path', [])
             snapshot['localPath'] = [{'x': round(x, 3), 'y': round(y, 3)} for x, y in local_path]
@@ -252,6 +254,7 @@ class AutonomousTasks:
             if hasattr(self.navigator, 'power_status'):
                 result['power'] = self.navigator.power_status()
             result['map'] = {'mapId': self.navigator.grid.map_id,
+                             'patrolRouteConfigured': bool(getattr(self.navigator, 'patrol_points', ())),
                              'localizationResetAvailable': getattr(self.navigator, 'reset_localization', None) is not None,
                              'localizationQuality': self.navigator.localization_quality() if hasattr(self.navigator, 'localization_quality') else 'unavailable',
                              'pose': pose.status(self.clock()) if pose else None,

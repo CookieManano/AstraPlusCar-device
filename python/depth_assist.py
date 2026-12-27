@@ -59,10 +59,17 @@ class DepthFrame:
     calibration: tuple
 
 
+@dataclass(frozen=True)
+class DepthColorPair:
+    depth: DepthFrame
+    jpeg: bytes
+    calibration: tuple
+
+
 class DepthMailbox:
     """One sampled frame, requested on demand. Never wait in the RGB producer."""
 
-    def __init__(self):
+    def __init__(self, color_capacity=0):
         ctx = get_context('spawn')
         self.requested = ctx.Event()
         self.lock = ctx.Lock()
@@ -72,12 +79,22 @@ class DepthMailbox:
         self.stamp = ctx.Value('d', 0, lock=False)
         self.scale_mm = ctx.Value('d', 0, lock=False)
         self.device_stamp = None
+        self.color_requested = ctx.Event() if color_capacity else None
+        self.color = ctx.RawArray('B', color_capacity) if color_capacity else None
+        self.color_size = ctx.Value('i', 0, lock=False)
+        self.color_calibration = ctx.RawArray('d', 26) if color_capacity else None
 
     def request(self):
         self.requested.set()
 
-    def publish(self, frame, params, now):
-        if not self.requested.is_set() or frame is None:
+    def request_color(self):
+        if self.color_requested is not None:
+            self.color_requested.set()
+            self.request()
+
+    def publish(self, frame, params, now, color_frame=None, jpeg=None):
+        want_color = self.color_requested is not None and self.color_requested.is_set()
+        if (not self.requested.is_set() and not want_color) or frame is None:
             return
         sensor_stamp = frame.get_timestamp()
         if sensor_stamp == self.device_stamp:
@@ -99,23 +116,67 @@ class DepthMailbox:
             np.frombuffer(self.pixels, dtype=np.uint16)[:] = raw[::SAMPLE_STEP, ::SAMPLE_STEP].ravel()
             self.calibration[:] = values
             self.scale_mm.value, self.stamp.value = scale, now
+            self.color_size.value = 0
+            if want_color:
+                self._publish_color(color_frame, jpeg, params, frame, sensor_stamp)
             self.device_stamp = sensor_stamp
             self.requested.clear()
         finally:
             self.lock.release()
 
-    def read(self, after, now):
+    def _publish_color(self, frame, jpeg, params, depth_frame, depth_stamp):
+        if frame is None or not jpeg or len(jpeg) > len(self.color):
+            return
+        self.color_requested.clear()
+        try:
+            rgb_stamp = frame.get_timestamp()
+            if rgb_stamp <= 0 or depth_stamp <= 0 or abs(rgb_stamp - depth_stamp) > 50:
+                # Astra+ can publish different hardware clock origins for RGB and depth.
+                # In that case compare their delivery timestamps on the SDK host clock.
+                rgb_host = frame.get_system_timestamp_us()
+                depth_host = depth_frame.get_system_timestamp_us()
+                if rgb_host <= 0 or depth_host <= 0 or abs(rgb_host - depth_host) > 50_000:
+                    return
+            rgb, distortion = params.rgb_intrinsic, params.rgb_distortion
+            if (rgb.width, rgb.height) != (frame.get_width(), frame.get_height()):
+                return
+            values = tuple(float(getattr(rgb, name)) for name in ('width', 'height', 'fx', 'fy', 'cx', 'cy'))
+            values += tuple(float(getattr(distortion, name))
+                            for name in ('k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6'))
+            values += tuple(params.transform.rot) + tuple(params.transform.trans)
+            if len(values) != len(self.color_calibration) or not all(map(math.isfinite, values)):
+                return
+            self.color_calibration[:] = values
+            np.frombuffer(self.color, dtype=np.uint8, count=len(jpeg))[:] = np.frombuffer(jpeg, dtype=np.uint8)
+            self.color_size.value = len(jpeg)
+        except (AttributeError, TypeError, ValueError):
+            # RGB registration is optional even when native shadow depth is usable.
+            return
+
+    def _read(self, after, now, with_color):
         if not self.lock.acquire(False):
             return None
         try:
             stamp = self.stamp.value
             if stamp <= after or not 0 <= now - stamp <= MAX_FRAME_AGE:
                 return None
+            if with_color and self.color_size.value == 0:
+                return None
             pixels = np.frombuffer(self.pixels, dtype=np.uint16).reshape(
                 DEPTH_HEIGHT // SAMPLE_STEP, DEPTH_WIDTH // SAMPLE_STEP).copy()
-            return DepthFrame(pixels, stamp, self.scale_mm.value, tuple(self.calibration))
+            depth = DepthFrame(pixels, stamp, self.scale_mm.value, tuple(self.calibration))
+            if with_color:
+                jpeg = bytes(np.frombuffer(self.color, dtype=np.uint8, count=self.color_size.value))
+                return DepthColorPair(depth, jpeg, tuple(self.color_calibration))
+            return depth
         finally:
             self.lock.release()
+
+    def read(self, after, now):
+        return self._read(after, now, with_color=False)
+
+    def read_color_pair(self, after, now):
+        return self._read(after, now, with_color=True)
 
 
 class DepthProjector:
@@ -198,16 +259,17 @@ class DepthEvidence:
 class DepthPoseBuffer:
     """Wait for delayed lidar poses using only compact, projected observations."""
 
-    def __init__(self):
+    def __init__(self, max_age=MAX_OBSERVATION_AGE):
         self.pending = deque(maxlen=8)
         self.last_pose_stamp = -math.inf
+        self.max_age = max_age
 
     def offer(self, stamp, points):
         self.pending.append((stamp, points))
 
     def match(self, pose, now):
         expired = 0
-        while self.pending and now - self.pending[0][0] > MAX_OBSERVATION_AGE:
+        while self.pending and now - self.pending[0][0] > self.max_age:
             self.pending.popleft()
             expired += 1
         if pose is None or pose.stamp <= self.last_pose_stamp:

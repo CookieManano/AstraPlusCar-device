@@ -95,7 +95,7 @@ AstraPlusCar 是一台以 **Orange Pi AI Pro（Ascend 平台）** 为主控的�
 | 巡线 LF | `cmd` 中输入 `LF` | AI 自动巡线 | `weights/lfnet.om`（需自备） |
 | 目标跟踪 Tracking | `cmd` 中输入 `Tracking` | AI 自动跟踪目标 | `weights/tracking.om`（需自备） |
 | 手机遥控 | `--mode phone` | HarmonyOS App | 手机 + 同一 WLAN |
-| 地图导航及巡检 | `--mode phone` | App 点选目标或启动巡检 | 已支持无车仿真，实车需地图、雷达及底盘标定，巡检另需检测模型 |
+| 地图导航及巡检 | `--mode phone` | App 点选目标或启动巡检 | 已支持无车仿真；巡检人员检测使用 `weights/yolo11n.om`（YOLO11n），路线 `patrol_points` 需现场确认 |
 | 地点语音导航 | App 语音模式，必要时使用 `/api/v1/voice/parse` | “去门口拍照”“回家”等 | 共享地点目录、当前地图、可选语义模型 |
 | RGB-D 房间扫描 | `--mode scan` + `rgbd_scan.py` | 录制配对的彩色/深度帧 | Astra+ RGB-D 与 Q8/USB 相机 |
 | 语音驾驶 | `--mode voice` 或 `--voice` | 中文短句 | Vosk + 麦克风 + 中文模型 |
@@ -139,11 +139,11 @@ SSH 终端里单键输入、不按回车，初始速度控制值 40（范围 0�
 
 `easy` 模式等价于启动后自动进入 `Helper`，不自动启动 `LF`。键盘运动键或空格可随时接管并结束 AI 控制；要恢复 AI 须退出后重启 `easy`，或在 `cmd` 中重新输入场景名。启动新场景会先停车并结束旧场景。
 
-模型状态：仓库目前提供 `yolo.om`，已在车上验证加载与照片推理；`lfnet.om` 与 `tracking.om` 仍需另行提供并验收。三者用途不同，不能靠重命名 `yolo.om` 代替。`Helper` 当前没有加载辅助分类模型 `cls.om`。
+模型状态：仓库目前提供 `yolo.om`，已在车上验证加载与照片推理；`lfnet.om` 与 `tracking.om` 仍需另行提供并验收。三者用途不同，不能靠重命名 `yolo.om` 代替。`Helper` 当前没有加载辅助分类模型 `cls.om`。巡检人员检测模型为 `weights/yolo11n.om`（YOLO11n，COCO `person`，pyACL 推理），已部署并验证 `modelReady=true`；它不能识别已登记人员身份，部署与限制见 [巡检 YOLO11 人员检测](docs/PATROL_YOLO11.md)。
 
 ### 2.4 手机遥控（phone）
 
-`--mode phone` 启动后自动开启相机与雷达，并监听 `0.0.0.0:8080`。手机与小车接入同一 WLAN，App 连接 `http://<小车地址>:8080` 即可看到视频、三向雷达与截图图库。
+`--mode phone` 启动后自动开启相机与雷达，并监听 `0.0.0.0:8080`。手机与小车接入同一 WLAN，App 连接 `http://<小车地址>:8080` 即可看到视频、三向雷达与截图图库。浏览器打开同一地址（或 `/preview`）可同时查看 Astra+ 与 USB 两路摄像头的只读网页预览，每路默认限 15 FPS。Astra+ 画面会叠加 YOLO11n 实时人物框、人数和置信度；USB 辅助画面仅显示视频，不运行人物识别。
 
 关键设计：
 
@@ -631,6 +631,7 @@ AstraPlusCar/                         # 工作区根目录，不是 Git 仓库
 │   │   ├── navigation_cli.py         # 坐标任务提交与重连处理
 │   │   ├── static_navigation_check.py # 静止定位/规划诊断
 │   │   ├── patrol_detection.py       # 巡检检测线程与事件
+│   │   ├── yolo11_detector.py        # YOLO11n pyACL 人员检测与巡逻工厂
 │   │   ├── voice_semantics.py        # 自然语言计划校验与模型客户端
 │   │   ├── phone_simulation.py       # 无硬件生产 HTTP 服务
 │   │   ├── chassis_guard.py / power_monitor.py  # 运动看门狗与电池限制
@@ -649,7 +650,7 @@ AstraPlusCar/                         # 工作区根目录，不是 Git 仓库
 │   │   │   ├── scenes/               # Manual、Helper、LF、Tracking 场景
 │   │   │   ├── models/               # Ascend 模型封装与后处理
 │   │   │   └── utils/                # 底盘、相机广播、日志与 ACL 工具
-│   │   ├── weights/                  # yolo.om；其他模型另行配置
+│   │   ├── weights/                  # yolo.om、yolo11n.om；其他模型另行配置
 │   │   ├── capture/                  # 默认截图输出
 │   │   ├── logs/                     # 运行日志
 │   │   └── test/

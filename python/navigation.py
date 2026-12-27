@@ -652,26 +652,27 @@ class Navigator:
             raise NavigationError(503, 'patrol_route_unavailable', 'Patrol route has not been configured')
         if kind == 'patrol' and not self.model_ready():
             raise NavigationError(503, 'model_unavailable', 'Patrol detector is unavailable')
-        # Validate the entire configured route before accepting the task.
         grid = self.current_grid()
         start = (pose.x, pose.y)
-        paths = []
-        for destination in self.goals:
-            yaw = pose.yaw if not paths else None
-            if kind == 'navigation':
-                # The static map determines whether the requested goal belongs
-                # to a connected region. Temporary barriers are explored locally.
-                self.grid.plan(start, destination, yaw)
-                try:
-                    path = self.plan_navigation_route(grid, start, destination, yaw, ())
-                except NavigationError:
-                    path = [start]
-                paths.append(path)
-            else:
-                paths.append(grid.smooth_path(start, grid.plan(start, destination, yaw)))
-            start = destination
-        self.segment_start = (pose.x, pose.y)
-        self.path = paths[0]
+        destination = self.goals[0]
+        defer_plan = kind == 'patrol' and self.planner_executor is not None
+        if kind == 'navigation':
+            # The static map determines whether the goal belongs to a connected region.
+            self.grid.plan(start, destination, pose.yaw)
+            try:
+                path = self.plan_navigation_route(grid, start, destination, pose.yaw, ())
+            except NavigationError:
+                path = [start]
+        else:
+            # Plan only the current leg in the start request. Future legs use
+            # fresh obstacles when the vehicle reaches each preceding waypoint.
+            allowed = self.grid.allowed_center if self.grid.center_mask is not None else self.grid.free
+            for index, point in enumerate(self.goals, 1):
+                if not allowed(self.grid.cell(*point)):
+                    raise NavigationError(409, 'goal_unreachable', f'Patrol waypoint {index} {point} is outside the allowed area')
+            path = [] if defer_plan else self.plan_route(grid, start, destination, pose.yaw)
+        self.segment_start = start
+        self.path = path
         self.destination = self.goals.pop(0)
         self.report(f'Navigation planned: start={pose.x:.3f},{pose.y:.3f} goal={self.destination} path={self.path}')
         self.last_motion = None
@@ -682,7 +683,7 @@ class Navigator:
         if self.proactive_plan is not None:
             self.proactive_plan.cancel()
             self.proactive_plan = None
-        self.replan_required = False
+        self.replan_required = defer_plan
         self.blocked_since = None
         self.blocked_regions.clear()
         self.next_obstacle_inspection = 0.0
@@ -1395,6 +1396,14 @@ class Navigator:
                 self.report(f'Navigation arrived: position={position} goal={self.destination}')
                 return 'arrived', False
             self.destination = self.goals.pop(0)
+            if self.planner_executor is not None:
+                self.path = []
+                self.next_replan = 0.0
+                self.blocked_since = None
+                self.arrival_samples = 0
+                self.arrival_stamp = self.arrival_started = None
+                self.replan_required = True
+                return self.wait_for_route(arbiter, grid, position, 'Planning next patrol waypoint', speed=speed)
             self.path = self.plan_route(grid, position, self.destination, pose.yaw)
             self.segment_start = position
             remaining = math.dist(position, self.destination)

@@ -133,10 +133,13 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
     if getattr(camera, 'depth_mailbox', None) is not None and 'depth_assist' in config:
         from depth_assist import DepthAssist, DepthSettings
         try:
-            assistance = DepthAssist(camera.depth_mailbox, DepthSettings.from_config(config['depth_assist']),
-                                     localization.pose, localization.obstacle_map, report)
+            settings = DepthSettings.from_config(config['depth_assist'])
+            assistance = DepthAssist(camera.depth_mailbox, settings, localization.pose, localization.obstacle_map, report)
             assistance.start()
             cleanup.callback(assistance.close)
+            if detector is not None and camera.depth_mailbox.color_requested is not None:
+                from patrol_position import PatrolPosition
+                detector.positioner = PatrolPosition(camera.depth_mailbox, settings, localization.pose, grid.map_id)
 
             def on_motion_state(active, moving=False):
                 localization.set_navigation_state(active, moving)
